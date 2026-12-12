@@ -63,6 +63,21 @@ export const DEFAULT_MAX_CHUNK_BYTES = 1_048_576;
 
 const MAX_STREAM_ID_LENGTH = 256;
 const READ_BATCH_SIZE = 100;
+
+/**
+ * What a live reader has already parsed from the block it is tailing. Block
+ * bodies are append-only (a flush extends the newest block, trim deletes
+ * whole blocks), so a later read of the same block can start after the part
+ * this reader already delivered instead of reading and parsing it again.
+ */
+type BlockReadCache = {
+  block: number;
+  seqFrom: number;
+  createdAt: number;
+  /** Characters of the block body parsed so far, as SQLite counts them. */
+  chars: number;
+  chunks: StreamJson[];
+};
 const DEFAULT_LIST_LIMIT = 100;
 
 const utf8 = new TextEncoder();
@@ -462,6 +477,13 @@ export class Streams extends LifecycleCapability {
     );
     let next = Math.max(0, options.from ?? 0);
     let signaledUpToDate = false;
+    const blockCache: BlockReadCache = {
+      block: -1,
+      seqFrom: -1,
+      createdAt: -1,
+      chars: 0,
+      chunks: []
+    };
 
     if (this.#state(streamId) === undefined) {
       throw new StreamNotFoundError(streamId);
@@ -470,7 +492,13 @@ export class Streams extends LifecycleCapability {
     for (;;) {
       if (signal?.aborted) throw signal.reason ?? new Error("Read aborted");
 
-      const rows = this.#readChunks(streamId, next, batchSize);
+      const rows = this.#readChunks(
+        streamId,
+        next,
+        batchSize,
+        Number.POSITIVE_INFINITY,
+        blockCache
+      );
       if (rows.length > 0) {
         next = rows[rows.length - 1].seq + 1;
         yield rows.map((row) => ({
@@ -1117,21 +1145,35 @@ export class Streams extends LifecycleCapability {
     streamId: string,
     fromSeq: number,
     limit: number,
-    maxChars = Number.POSITIVE_INFINITY
+    maxChars = Number.POSITIVE_INFINITY,
+    cache?: BlockReadCache
   ): StreamChunkRow[] {
     this.#foldLegacyChunks(streamId);
     const rows: StreamChunkRow[] = [];
     let chars = 0;
     let block = -1;
     while (rows.length < limit && chars < maxChars) {
+      // A cached block is read from where this reader stopped parsing:
+      // `chars` counts SQLite characters, which is what substr() takes.
+      const cached = cache && cache.block > block ? cache : undefined;
       const next = this.#sql<{
         block: number;
         seq_from: number;
         seq_to: number;
         body: string;
+        body_chars: number;
+        created_at: number;
         updated_at: number;
       }>`
-        SELECT block, seq_from, seq_to, body, updated_at
+        SELECT block, seq_from, seq_to, updated_at, created_at,
+          length(body) AS body_chars,
+          CASE
+            WHEN block = ${cached?.block ?? -1}
+              AND seq_from = ${cached?.seqFrom ?? -1}
+              AND created_at = ${cached?.createdAt ?? -1}
+              THEN substr(body, ${(cached?.chars ?? 0) + 1})
+            ELSE body
+          END AS body
         FROM ${this.#tables.blocks}
         WHERE stream_id = ${streamId} AND block > ${block} AND seq_to > ${fromSeq}
         ORDER BY block ASC
@@ -1139,7 +1181,36 @@ export class Streams extends LifecycleCapability {
       `[0];
       if (!next) break;
       block = next.block;
-      const chunks = JSON.parse(`[${next.body}]`) as StreamJson[];
+      let chunks: StreamJson[];
+      if (
+        cache &&
+        next.block === cache.block &&
+        next.seq_from === cache.seqFrom &&
+        next.created_at === cache.createdAt
+      ) {
+        // The prefix is unchanged by construction; parse only the suffix.
+        // It starts on a chunk boundary, so at most one comma separates it
+        // from the part already parsed.
+        const suffix = next.body.startsWith(",")
+          ? next.body.slice(1)
+          : next.body;
+        if (suffix !== "") {
+          for (const chunk of JSON.parse(`[${suffix}]`) as StreamJson[]) {
+            cache.chunks.push(chunk);
+          }
+        }
+        cache.chars = next.body_chars;
+        chunks = cache.chunks;
+      } else {
+        chunks = JSON.parse(`[${next.body}]`) as StreamJson[];
+        if (cache) {
+          cache.block = next.block;
+          cache.seqFrom = next.seq_from;
+          cache.createdAt = next.created_at;
+          cache.chars = next.body_chars;
+          cache.chunks = chunks;
+        }
+      }
       for (
         let seq = Math.max(fromSeq, next.seq_from);
         seq < next.seq_to && rows.length < limit && chars < maxChars;
