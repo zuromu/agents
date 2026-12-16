@@ -563,6 +563,35 @@ describe("chat completions wire — request body", () => {
       tool_call_id: "call-1"
     });
   });
+
+  it("separates adjacent text parts of a user message", async () => {
+    // A user message made only of text is flattened to one string for
+    // Workers AI; adjacent parts must keep their own block structure, or a
+    // code fence that follows prose loses the line break before it.
+    const binding = fakeBinding(() => jsonResponse({ choices: [] }));
+    const ai = createAI({ binding: asAi(binding) });
+    await ai(MODEL).doGenerate(
+      callOptions({
+        prompt: [
+          {
+            content: [
+              { text: "Review this file:", type: "text" },
+              { text: "```ts\nconst a = 1\n```", type: "text" }
+            ],
+            role: "user"
+          }
+        ]
+      })
+    );
+    const messages = field(binding.calls[0].input, "messages") as Record<
+      string,
+      unknown
+    >[];
+    expect(messages[0]).toEqual({
+      content: "Review this file:\n\n```ts\nconst a = 1\n```",
+      role: "user"
+    });
+  });
 });
 
 describe("chat completions wire — streaming", () => {

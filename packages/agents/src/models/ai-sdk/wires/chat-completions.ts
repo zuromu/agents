@@ -197,9 +197,12 @@ function userContent(
     );
   }
   if (onlyText) {
+    // Workers AI rejects array content, so text parts are flattened to one
+    // string. Keep a blank line between them: each part is its own block, and
+    // a bare join glues a code fence onto the prose before it.
     return parts
       .map((part) => (part.type === "text" ? part.text : ""))
-      .join("");
+      .join("\n\n");
   }
   return parts;
 }
