@@ -208,6 +208,56 @@ describe("DynamicWorkerExecutor", () => {
     expect(result.result).toEqual({ isBuffer: true, values: [4, 5, 6] });
   });
 
+  it("should preserve typed array and DataView types across the sandbox boundary", async () => {
+    const accept = vi.fn(async (...args: unknown[]) => {
+      const input = args[0] as {
+        ints: Int32Array;
+        floats: Float64Array;
+        view: DataView;
+      };
+      expect(input.ints).toBeInstanceOf(Int32Array);
+      expect(Array.from(input.ints)).toEqual([1, -2, 3]);
+      expect(input.floats).toBeInstanceOf(Float64Array);
+      expect(Array.from(input.floats)).toEqual([1.5, -2.25]);
+      expect(input.view).toBeInstanceOf(DataView);
+      expect(input.view.byteLength).toBe(2);
+      expect(input.view.getUint8(0)).toBe(8);
+      return input;
+    });
+    const executor = new DynamicWorkerExecutor({ loader: env.LOADER });
+
+    const result = await executor.execute(
+      `async () => {
+        const out = await codemode.accept({
+          ints: new Int32Array([1, -2, 3]),
+          floats: new Float64Array([1.5, -2.25]),
+          view: new DataView(new Uint8Array([9, 8, 7, 6]).buffer, 1, 2)
+        });
+        return {
+          ints: out.ints instanceof Int32Array,
+          intsValues: Array.from(out.ints),
+          floats: out.floats instanceof Float64Array,
+          floatsValues: Array.from(out.floats),
+          view: out.view instanceof DataView,
+          viewLength: out.view.byteLength,
+          viewFirst: out.view.getUint8(0)
+        };
+      }`,
+      [codemodeProvider({ accept })]
+    );
+
+    expect(result.error).toBeUndefined();
+    expect(result.result).toEqual({
+      ints: true,
+      intsValues: [1, -2, 3],
+      floats: true,
+      floatsValues: [1.5, -2.25],
+      view: true,
+      viewLength: 2,
+      viewFirst: 8
+    });
+  });
+
   it("should preserve only visible bytes from ArrayBuffer views", async () => {
     const accept = vi.fn(async (...args: unknown[]) => {
       const input = args[0] as { bytes: Uint8Array };
@@ -283,6 +333,8 @@ describe("DynamicWorkerExecutor", () => {
       "Math",
       "Uint8Array",
       "ArrayBuffer",
+      "Int32Array",
+      "DataView",
       "btoa",
       "atob"
     ]) {

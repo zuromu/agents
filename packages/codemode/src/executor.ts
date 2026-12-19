@@ -67,6 +67,19 @@ function disposeQuietly(resource: unknown): void {
 
 const SANDBOX_CODEC = String.raw`
     const __CODEMODE_BINARY_TAG = "__codemode_binary_v1__";
+    const __CODEMODE_VIEW_FACTORIES = {
+      Int8Array: (buffer) => new Int8Array(buffer),
+      Uint8ClampedArray: (buffer) => new Uint8ClampedArray(buffer),
+      Int16Array: (buffer) => new Int16Array(buffer),
+      Uint16Array: (buffer) => new Uint16Array(buffer),
+      Int32Array: (buffer) => new Int32Array(buffer),
+      Uint32Array: (buffer) => new Uint32Array(buffer),
+      Float32Array: (buffer) => new Float32Array(buffer),
+      Float64Array: (buffer) => new Float64Array(buffer),
+      BigInt64Array: (buffer) => new BigInt64Array(buffer),
+      BigUint64Array: (buffer) => new BigUint64Array(buffer),
+      DataView: (buffer) => new DataView(buffer)
+    };
     function __bytesToBase64(bytes) {
       let binary = "";
       const chunkSize = 0x8000;
@@ -89,17 +102,24 @@ const SANDBOX_CODEC = String.raw`
         return { [__CODEMODE_BINARY_TAG]: "ArrayBuffer", data: __bytesToBase64(new Uint8Array(value)) };
       }
       if (ArrayBuffer.isView(value)) {
-        return { [__CODEMODE_BINARY_TAG]: "ArrayBufferView", data: __bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
+        const tag = Object.prototype.toString.call(value).slice(8, -1);
+        if (!Object.prototype.hasOwnProperty.call(__CODEMODE_VIEW_FACTORIES, tag)) {
+          throw new TypeError("Unsupported binary view type: " + tag);
+        }
+        return { [__CODEMODE_BINARY_TAG]: tag, data: __bytesToBase64(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
       }
       return value;
     }
     function __decodeCodemodeValue(value) {
       if (!value || typeof value !== "object" || !(__CODEMODE_BINARY_TAG in value) || typeof value.data !== "string") return value;
+      const tag = value[__CODEMODE_BINARY_TAG];
+      if (tag !== "ArrayBuffer" && tag !== "Uint8Array" && tag !== "ArrayBufferView" && !Object.prototype.hasOwnProperty.call(__CODEMODE_VIEW_FACTORIES, tag)) return value;
       const bytes = __base64ToBytes(value.data);
-      if (value[__CODEMODE_BINARY_TAG] === "ArrayBuffer") {
+      if (tag === "ArrayBuffer") {
         return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
       }
-      return bytes;
+      if (tag === "Uint8Array" || tag === "ArrayBufferView") return bytes;
+      return __CODEMODE_VIEW_FACTORIES[tag](bytes.buffer);
     }
     function __stringifyForCodemode(value) {
       return JSON.stringify(value, (_key, nested) => __encodeCodemodeValue(nested));
@@ -359,6 +379,7 @@ export class DynamicWorkerExecutor implements Executor {
       "__connectors",
       "__logs",
       "__CODEMODE_BINARY_TAG",
+      "__CODEMODE_VIEW_FACTORIES",
       "__bytesToBase64",
       "__base64ToBytes",
       "__encodeCodemodeValue",
@@ -379,6 +400,17 @@ export class DynamicWorkerExecutor implements Executor {
       "Math",
       "Uint8Array",
       "ArrayBuffer",
+      "Int8Array",
+      "Uint8ClampedArray",
+      "Int16Array",
+      "Uint16Array",
+      "Int32Array",
+      "Uint32Array",
+      "Float32Array",
+      "Float64Array",
+      "BigInt64Array",
+      "BigUint64Array",
+      "DataView",
       "btoa",
       "atob"
     ]);

@@ -16,10 +16,52 @@
 export const BINARY_TAG = "__codemode_binary_v1__";
 const BIGINT_TAG = "__codemode_bigint_v1__";
 
+type BinaryTag =
+  | "Uint8Array"
+  | "ArrayBuffer"
+  | "Int8Array"
+  | "Uint8ClampedArray"
+  | "Int16Array"
+  | "Uint16Array"
+  | "Int32Array"
+  | "Uint32Array"
+  | "Float32Array"
+  | "Float64Array"
+  | "BigInt64Array"
+  | "BigUint64Array"
+  | "DataView"
+  // Legacy tag emitted for all non-Uint8Array views before they were encoded
+  // with their concrete constructor name. Still decoded as Uint8Array.
+  | "ArrayBufferView";
+
 type EncodedBinary = {
-  [BINARY_TAG]: "Uint8Array" | "ArrayBuffer" | "ArrayBufferView";
+  [BINARY_TAG]: BinaryTag;
   data: string;
 };
+
+type BinaryViewFactory = (buffer: ArrayBufferLike) => ArrayBufferView;
+
+const VIEW_FACTORIES: Partial<Record<BinaryTag, BinaryViewFactory>> = {
+  Int8Array: (buffer) => new Int8Array(buffer),
+  Uint8ClampedArray: (buffer) => new Uint8ClampedArray(buffer),
+  Int16Array: (buffer) => new Int16Array(buffer),
+  Uint16Array: (buffer) => new Uint16Array(buffer),
+  Int32Array: (buffer) => new Int32Array(buffer),
+  Uint32Array: (buffer) => new Uint32Array(buffer),
+  Float32Array: (buffer) => new Float32Array(buffer),
+  Float64Array: (buffer) => new Float64Array(buffer),
+  BigInt64Array: (buffer) => new BigInt64Array(buffer),
+  BigUint64Array: (buffer) => new BigUint64Array(buffer),
+  DataView: (buffer) => new DataView(buffer)
+};
+
+function hasFactory(tag: string): tag is BinaryTag {
+  return Object.prototype.hasOwnProperty.call(VIEW_FACTORIES, tag);
+}
+
+function binaryViewTag(value: ArrayBufferView): string {
+  return Object.prototype.toString.call(value).slice(8, -1);
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -52,11 +94,14 @@ export function encodeCodemodeValue(value: unknown): unknown {
     };
   }
   if (ArrayBuffer.isView(value)) {
-    const view = value as ArrayBufferView;
+    const tag = binaryViewTag(value);
+    if (!hasFactory(tag)) {
+      throw new TypeError(`Unsupported binary view type: ${tag}`);
+    }
     return {
-      [BINARY_TAG]: "ArrayBufferView",
+      [BINARY_TAG]: tag,
       data: bytesToBase64(
-        new Uint8Array(view.buffer, view.byteOffset, view.byteLength)
+        new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
       )
     };
   }
@@ -68,15 +113,28 @@ export function decodeCodemodeValue(value: unknown): unknown {
     return value;
   }
   const encoded = value as EncodedBinary;
-  if (typeof encoded.data !== "string") return value;
+  const tag = encoded[BINARY_TAG];
+  if (
+    typeof encoded.data !== "string" ||
+    typeof tag !== "string" ||
+    (tag !== "ArrayBuffer" &&
+      tag !== "Uint8Array" &&
+      tag !== "ArrayBufferView" &&
+      !hasFactory(tag))
+  ) {
+    return value;
+  }
   const bytes = base64ToBytes(encoded.data);
-  if (encoded[BINARY_TAG] === "ArrayBuffer") {
+  if (tag === "ArrayBuffer") {
     return bytes.buffer.slice(
       bytes.byteOffset,
       bytes.byteOffset + bytes.byteLength
     );
   }
-  return bytes;
+  if (tag === "Uint8Array" || tag === "ArrayBufferView") {
+    return bytes;
+  }
+  return VIEW_FACTORIES[tag]!(bytes.buffer);
 }
 
 export function stringifyForCodemode(value: unknown): string {
